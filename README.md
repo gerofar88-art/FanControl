@@ -64,9 +64,66 @@ Presets fournis par défaut :
 - Affichage net à 125 % / 150 % (`gdiScaling` dans le manifeste).
 - Interface sombre noir / violet `#7427D8`, polices Bahnschrift + Consolas, angles chanfreinés.
 
+## PC compatibles
+
+FanControl fonctionne sur **tout portable à châssis Clevo** dont le contrôleur embarqué (EC) est exposé par `ClevoEcInfo.dll` (« CLEVO EC FAN LIB ») avec le pilote `zntport` — c'est-à-dire les portables Clevo livrés avec *Clevo Control Center* / *Clevo Fan Control* et équipés de **deux ventilateurs** (1 = CPU, 2 = GPU). La compatibilité dépend du **châssis** (carte mère), pas de la marque.
+
+### Testé
+
+| Modèle | Châssis Clevo (carte mère) | Configuration testée |
+|---|---|---|
+| **Medion Erazer Deputy P60i** | **NP50RND / NP50RND1** (carte mère `NPxxRNx`) | i5-12450H, RTX 4060, BIOS Insyde 1.07 — 3 modes, courbes, presets, sécurité et tray validés |
+
+### Châssis Clevo compatibles (même EC `ClevoEcInfo.dll`)
+
+| Famille | Exemples de modèles Clevo |
+|---|---|
+| **NP** — 12e–14e gén. (2023–2025) | NP50RN, NP50RNB-Y, NP50RNC-Y, NP50RND, NP50RND1, NP50RND-Y, NP50RNJT, NP60RN, NP70RN, NP70RNJT, NP50SN, NP50SND, NP70SN, NP70SND, NP70RND, NP70RND1, NP50PNP(-M) |
+| **V** — 12e–14e gén. (2023–2025) | V155RNDQ, V255RNN, V360SNNQ, V360SNPQ, V360SNRQ, V560TU |
+| **NH** — 10e–13e gén. (2020–2023) | NH50, NH55, NH58, NH70, NH77 |
+| **N** — 8e–10e gén. (2018–2020) | N850, N870, N950, N960 |
+| **P** — 4e–10e gén. (2013–2020) | P150, P151, P157, P159, P170, P175, P177, P179, P650, P651, P655, P670, P750, P751, P770, P775, P870, P895, P950, P960, P970 |
+| **W** — 4e gén. (2013–2015) | W230, W350, W650, W670, W860 |
+| **X** — haut de gamme (2019–2023) | X170KM-G (X580 et générations suivantes : nouvelle EC, non testés) |
+
+> Les générations récentes (séries **NP** et **V**) sont celles vérifiées sur cette machine ; les séries plus anciennes (P, W, N, NH, X) utilisent la même bibliothèque Clevo mais n'ont pas été testées ici. Clevo ne publie pas de liste exhaustive : la règle de vérification ci-dessous fait foi.
+
+### Marques revendant des châssis Clevo
+
+Un portable de l'une de ces marques est compatible **si et seulement si** son modèle repose sur un châssis Clevo de la liste ci-dessus (ces marques vendent aussi des châssis d'autres ODM, non compatibles) :
+
+- **Medion Erazer** (Allemagne / France) — modèles Clevo identifiés :
+  - Deputy P60i → NP50RND / NP50RND1
+  - Deputy P60 → NP50RND1
+  - Deputy P50 → NP50SND
+  - Deputy P30 → NP50PNP-M
+  - Deputy P40 → V155RNDQ
+  - Deputy 15 P1 → V255RNN
+  - Defender P40 → NP70SND
+  - Defender P50 → NP70RND1
+  - Defender P50i → NP70RND
+- **Clevo** (barebones, dont Clevo Europe / BTO) : NP50RN, NP70RN… ;
+- **Sager**, **Eurocom**, **Origin PC**, **Hasee**, **Metabox**, **Dream Machines**, **XMG / Schenker** (XMG Ultra, Focus…), **TUXEDO Computers**, **PC Specialist** : uniquement sur leurs modèles à châssis Clevo.
+
+### Comment vérifier que ton PC est compatible
+
+1. Carte mère de nom Clevo (`NPxx`, `NHxx`, `Nxxx`, `Pxxx`, `Wxxx`, `Xxxx`, `Vxxx`) — en PowerShell :
+   ```powershell
+   (Get-CimInstance Win32_BaseBoard).Product
+   ```
+   Exemple sur le Medion Erazer Deputy P60i : `NPxxRNx`.
+2. Un fichier `ClevoEcInfo.dll` est présent dans les pilotes/utilitaires du constructeur (*Clevo Control Center*, *Clevo Fan Control*) et le pilote `zntport` est installé (fourni par Clevo / NTPort 2.8).
+3. Au lancement, FanControl affiche deux températures (CPU + GPU) et deux PWM : c'est compatible.
+
+### Non compatibles
+
+- Portables **non-Clevo** (Tongfang, Uniwill, etc.), même s'ils ressemblent à des Clevo — EC différent, `ClevoEcInfo.dll` ne s'y initialise pas ;
+- modèles Clevo **mono-ventilateur** (pas de capteur / ventilo 2) ;
+- châssis Clevo trop récents dont l'EC n'expose plus `ClevoEcInfo.dll` (ex. X580, non testé).
+
 ## Prérequis
 
-- Portable **Clevo** dont l'EC est pilotable par `ClevoEcInfo.dll` (déjà présent dans le dépôt) et le pilote `zntport` installé ;
+- un portable compatible (voir ci-dessus), pilote `zntport` installé ;
 - Windows 10 / 11 x64 — l'exe est compilé en **x86** car la DLL Clevo est 32 bits ;
 - .NET Framework 4.x (présent d'origine sur Windows) — aucune installation, pas de droits administrateur nécessaires.
 
