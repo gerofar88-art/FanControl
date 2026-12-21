@@ -1,0 +1,8 @@
+# Sortie de compilation (regenerer avec compiler.bat)
+FanControl.exe
+
+# Donnees d'execution : les presets actifs vivent dans %AppData%\FanControl
+presets.txt
+
+# Sauvegarde de la version precedente
+backup_avant_modifs/
