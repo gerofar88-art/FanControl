@@ -1,4 +1,6 @@
 # Sortie de compilation (regenerer avec compiler.bat)
+ClevoVane.exe
+ClevoVaneSimu.exe
 FanControl.exe
 
 # Donnees d'execution : les presets actifs vivent dans %AppData%\FanControl

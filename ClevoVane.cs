@@ -12,22 +12,52 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-static class Ec
+// identite de l'appli (anciennement "FanControl", nom deja pris par un autre logiciel tres connu)
+static class App
 {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct EcData { public byte Remote, Local, FanDuty, Reserve; }
+#if !SIMU
+    public const string Name = "ClevoVane";
+    // inchange depuis FanControl, expres : l'ancienne et la nouvelle version ne peuvent pas piloter les ventilos en meme temps
+    public const string MutexName = "FanControlSingleInstance";
+#else
+    public const string Name = "ClevoVaneSimu";
+    public const string MutexName = "ClevoVaneSimuSingleInstance";
+#endif
 
-    [DllImport("ClevoEcInfo.dll", CallingConvention = CallingConvention.Cdecl)]
-    public static extern bool InitIo();
-    [DllImport("ClevoEcInfo.dll", CallingConvention = CallingConvention.Cdecl)]
-    public static extern EcData GetTempFanDuty(int fanNr);
-    [DllImport("ClevoEcInfo.dll", CallingConvention = CallingConvention.Cdecl)]
-    public static extern void SetFanDuty(int fanNr, int duty);
-    [DllImport("ClevoEcInfo.dll", CallingConvention = CallingConvention.Cdecl)]
-    public static extern void SetFanDutyAuto(int fanNr);
+    // reprend les donnees de FanControl au premier lancement
+    public static void MigrateFromFanControl()
+    {
+#if !SIMU
+        try
+        {
+            string old = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FanControl");
+            string oldPresets = Path.Combine(old, "presets.txt"), presets = AppPaths.Of("presets.txt");
+            if (File.Exists(oldPresets) && !File.Exists(presets)) File.Copy(oldPresets, presets);
+            Turbo.RepairOldVersion(Path.Combine(old, "turbo-origine.txt"));
+
+            using (var src = Registry.CurrentUser.OpenSubKey(@"Software\FanControl"))
+            using (var dst = Registry.CurrentUser.CreateSubKey(@"Software\ClevoVane"))
+                if (src != null)
+                    foreach (string n in new string[] { "Langue", "VentilosLies" })
+                        if (src.GetValue(n) is int && dst.GetValue(n) == null) dst.SetValue(n, src.GetValue(n));
+
+            // demarrage auto : seulement notre ancienne entree (l'autre logiciel "FanControl" n'utilise pas --tray)
+            using (var run = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+            {
+                string v = run == null ? null : run.GetValue("FanControl") as string;
+                if (v != null && v.EndsWith("\\FanControl.exe\" --tray", StringComparison.OrdinalIgnoreCase))
+                {
+                    run.SetValue(Name, "\"" + Application.ExecutablePath + "\" --tray");
+                    run.DeleteValue("FanControl", false);
+                }
+            }
+        }
+        catch (Exception ex) { Log.Write("reprise des donnees de FanControl", ex); }
+#endif
+    }
 }
 
-// ---------- fichiers de l'appli : %AppData%\FanControl (inscriptible meme si l'exe est dans Program Files) ----------
+// ---------- fichiers de l'appli : %AppData%\ClevoVane (inscriptible meme si l'exe est dans Program Files) ----------
 static class AppPaths
 {
     static string dir;
@@ -38,7 +68,7 @@ static class AppPaths
         {
             if (dir == null)
             {
-                dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FanControl");
+                dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), App.Name);
                 try { Directory.CreateDirectory(dir); } catch { }
             }
             return dir;
@@ -46,6 +76,15 @@ static class AppPaths
     }
 
     public static string Of(string name) { return Path.Combine(Dir, name); }
+
+    // fichier temporaire puis remplacement : une coupure ne laisse jamais un fichier a moitie ecrit
+    public static void WriteAtomic(string path, string text)
+    {
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, text, new UTF8Encoding(false));
+        if (File.Exists(path)) File.Replace(tmp, path, null);
+        else File.Move(tmp, path);
+    }
 }
 
 // journal des erreurs (au lieu de catch { } muets)
@@ -70,10 +109,10 @@ static class Log
     }
 }
 
-// petits reglages persistants (HKCU\Software\FanControl)
+// petits reglages persistants (HKCU\Software\ClevoVane)
 static class Settings
 {
-    const string KeyPath = @"Software\FanControl";
+    const string KeyPath = @"Software\" + App.Name;
 
     public static bool GetBool(string name, bool def)
     {
@@ -126,199 +165,8 @@ static class Settings
 static class Loc
 {
     public static bool Fr;
+    public static void Load() { Fr = Settings.GetInt("Langue", 0) == 1; }
     public static string T(string en, string fr) { return Fr ? fr : en; }
-}
-
-// Turbo = "etat maximal du processeur" (PROCTHROTTLEMAX) du plan d'alimentation actif ; 99 % coupe le boost.
-// La valeur d'origine est ecrite sur disque AVANT la premiere modification : si l'appli plante ou est tuee,
-// le lancement suivant la retrouve et la remet a la fermeture (sinon le turbo resterait coupe pour toujours).
-// Les appels a powercfg se font hors du thread de l'interface (pas de gel de la fenetre).
-static class Turbo
-{
-    // chemin complet : sans lui, Windows chercherait d'abord un "powercfg.exe" dans le dossier de l'appli
-    static readonly string PowerCfg = Path.Combine(Environment.SystemDirectory, "powercfg.exe");
-    static string StatePath { get { return AppPaths.Of("turbo-origine.txt"); } }
-
-    static readonly object applyGate = new object();
-    static readonly object stateGate = new object();
-    static int origAc = 100, origDc = 100;
-    static int applied = -1;   // valeur actuellement en place (-1 = inconnue)
-    static int desired = -1;   // valeur voulue (-1 = rien a faire)
-
-    public static void Init()
-    {
-        int ac, dc;
-        bool known = Query(out ac, out dc);
-        if (known && ac == dc) applied = ac;
-
-        int sAc, sDc;
-        if (ReadState(out sAc, out sDc)) { origAc = sAc; origDc = sDc; } // plantage precedent : vraies valeurs d'origine
-        else if (known) { origAc = ac; origDc = dc; }
-    }
-
-    public static void Set(bool on)
-    {
-        lock (stateGate) desired = on ? 100 : 99;
-        ThreadPool.QueueUserWorkItem(delegate { Flush(); });
-    }
-
-    static void Flush()
-    {
-        lock (applyGate)
-        {
-            int want;
-            lock (stateGate) want = desired;
-            if (want < 0 || want == applied) return;
-            SaveState();
-            applied = Write(want, want) ? want : -1;
-        }
-    }
-
-    // synchrone : appele a la fermeture et en cas de plantage
-    public static void RestoreOriginal()
-    {
-        lock (stateGate) desired = -1;
-        if (!Monitor.TryEnter(applyGate, 8000)) return;
-        try
-        {
-            if (!File.Exists(StatePath)) return; // jamais modifie
-            bool ok = (applied == origAc && origAc == origDc) || Write(origAc, origDc);
-            if (!ok) return; // on garde le fichier : le prochain lancement reessaiera
-            applied = origAc == origDc ? origAc : -1;
-            try { File.Delete(StatePath); } catch (Exception ex) { Log.Write("suppression " + StatePath, ex); }
-        }
-        finally { Monitor.Exit(applyGate); }
-    }
-
-    static void SaveState()
-    {
-        if (File.Exists(StatePath)) return;
-        try { File.WriteAllText(StatePath, origAc + "," + origDc); }
-        catch (Exception ex) { Log.Write("ecriture " + StatePath, ex); }
-    }
-
-    static bool ReadState(out int ac, out int dc)
-    {
-        ac = dc = 100;
-        try
-        {
-            if (!File.Exists(StatePath)) return false;
-            string[] p = File.ReadAllText(StatePath).Trim().Split(',');
-            return p.Length == 2 && int.TryParse(p[0], out ac) && int.TryParse(p[1], out dc)
-                && ac >= 0 && ac <= 100 && dc >= 0 && dc <= 100;
-        }
-        catch { return false; }
-    }
-
-    static bool Query(out int ac, out int dc)
-    {
-        ac = dc = -1;
-        string output = Run("/query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX");
-        if (output == null) return false;
-        // les libelles dependent de la langue de Windows : les deux dernieres valeurs hexa sont secteur puis batterie
-        MatchCollection m = Regex.Matches(output, @"0x([0-9a-fA-F]{8})");
-        if (m.Count < 2) return false;
-        ac = Convert.ToInt32(m[m.Count - 2].Groups[1].Value, 16);
-        dc = Convert.ToInt32(m[m.Count - 1].Groups[1].Value, 16);
-        return ac >= 0 && ac <= 100 && dc >= 0 && dc <= 100;
-    }
-
-    static bool Write(int ac, int dc)
-    {
-        // "&" et non "&&" : on tente les trois commandes meme si l'une echoue
-        return (Run("/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX " + ac) != null)
-             & (Run("/setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX " + dc) != null)
-             & (Run("/setactive SCHEME_CURRENT") != null);
-    }
-
-    static string Run(string args)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo(PowerCfg, args)
-            {
-                CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardOutput = true
-            };
-            using (var p = new Process { StartInfo = psi })
-            {
-                var sb = new StringBuilder();
-                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
-                p.Start();
-                p.BeginOutputReadLine();
-                if (!p.WaitForExit(3000))
-                {
-                    try { p.Kill(); } catch { }
-                    Log.Write("powercfg " + args + " : delai depasse", null);
-                    return null;
-                }
-                p.WaitForExit(); // attend la fin de la lecture asynchrone
-                if (p.ExitCode != 0) { Log.Write("powercfg " + args + " : code " + p.ExitCode, null); return null; }
-                lock (sb) return sb.ToString();
-            }
-        }
-        catch (Exception ex) { Log.Write("powercfg " + args, ex); return null; }
-    }
-}
-
-// un ventilateur + son capteur : lecture filtree, lissage, ecritures EC limitees au necessaire
-class FanChannel
-{
-    const int FaultReads = 6;        // 6 lectures aberrantes de suite (3 s) = capteur considere en panne
-    const int RampDownPerTick = 2;   // descente max 2 % par tick (4 %/s) ; la montee reste immediate
-    const int RefreshTicks = 10;     // reecrit la meme valeur toutes les ~5 s au cas ou l'EC reprendrait la main
-
-    public readonly int Index;
-    public int Temp, RawDuty;
-    int invalidReads;
-    int current = -1, lastWritten = -1, ticksSinceWrite;
-    bool auto, autoKnown;
-
-    public FanChannel(int index) { Index = index; }
-
-    public bool Faulty { get { return invalidReads >= FaultReads; } }
-    public int DutyPercent { get { return (RawDuty * 100 + 127) / 255; } }
-
-    public void Read()
-    {
-        var d = Ec.GetTempFanDuty(Index);
-        // ignore les lectures EC aberrantes (146 °C...) qui sortent juste apres une bascule auto/manuel
-        if (d.Remote > 0 && d.Remote <= 120) { Temp = d.Remote; invalidReads = 0; }
-        else if (invalidReads < FaultReads) invalidReads++;
-        RawDuty = d.FanDuty;
-    }
-
-    public void SetAuto()
-    {
-        current = -1;
-        lastWritten = -1;
-        if (autoKnown && auto) return;
-        Ec.SetFanDutyAuto(Index);
-        auto = true;
-        autoKnown = true;
-    }
-
-    public void SetPercent(int target, bool smooth)
-    {
-        if (smooth && current >= 0 && target < current) target = Math.Max(target, current - RampDownPerTick);
-        current = target;
-        int raw = target * 255 / 100;
-        ticksSinceWrite++;
-        if (autoKnown && !auto && raw == lastWritten && ticksSinceWrite < RefreshTicks) return;
-        Ec.SetFanDuty(Index, raw);
-        lastWritten = raw;
-        ticksSinceWrite = 0;
-        auto = false;
-        autoKnown = true;
-    }
-
-    // apres un reveil : l'etat reel de l'EC est inconnu, tout sera reecrit
-    public void Reset()
-    {
-        autoKnown = false;
-        current = -1;
-        lastWritten = -1;
-        invalidReads = 0;
-    }
 }
 
 static class Theme
@@ -422,7 +270,8 @@ class TempCard : FlatControl
 {
     public string Caption;
     public int Temp, Duty;
-    public bool Fault;
+    public bool Fault, Stalled;
+    public int Rpm = -1;
 
     public TempCard(string caption, int x, int y) : base(false)
     {
@@ -431,10 +280,11 @@ class TempCard : FlatControl
         Size = new Size(190, 116);
     }
 
-    public void Set(int temp, int duty, bool fault)
+    public void Set(FanChannel f)
     {
-        if (Temp == temp && Duty == duty && Fault == fault) return;
-        Temp = temp; Duty = duty; Fault = fault;
+        int rpm = f.Rpm < 0 ? -1 : (f.Rpm + 5) / 10 * 10; // a la dizaine : pas de chiffres qui dansent
+        if (Temp == f.Temp && Duty == f.DutyPercent && Fault == f.Faulty && Rpm == rpm && Stalled == f.Stalled) return;
+        Temp = f.Temp; Duty = f.DutyPercent; Fault = f.Faulty; Rpm = rpm; Stalled = f.Stalled;
         Invalidate();
     }
 
@@ -447,11 +297,13 @@ class TempCard : FlatControl
         using (var path = Theme.Chamfer(Theme.Inset(Width, Height), 14f))
         {
             using (var fill = new SolidBrush(Theme.Panel)) g.FillPath(fill, path);
-            using (var pen = new Pen(Fault ? Theme.Amber : Theme.Border, 1f)) g.DrawPath(pen, path);
+            using (var pen = new Pen(Stalled ? Theme.Red : Fault ? Theme.Amber : Theme.Border, 1f)) g.DrawPath(pen, path);
         }
 
         TextRenderer.DrawText(g, Caption, Theme.FontLabel, new Rectangle(16, 10, Width - 32, 18), Theme.Accent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-        if (Fault)
+        if (Stalled)
+            TextRenderer.DrawText(g, Loc.T("FAN STOPPED", "VENTILO ARRÊTÉ"), Theme.FontMicroBold, new Rectangle(16, 10, Width - 32, 18), Theme.Red, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+        else if (Fault)
             TextRenderer.DrawText(g, Loc.T("SENSOR ?", "CAPTEUR ?"), Theme.FontMicroBold, new Rectangle(16, 10, Width - 32, 18), Theme.Amber, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
 
         Color tc = Fault ? Theme.DimLine : Theme.TempColor(Temp);
@@ -460,10 +312,10 @@ class TempCard : FlatControl
         Size bigSize = TextRenderer.MeasureText(g, big, Theme.FontTemp, new Size(400, 100), TextFormatFlags.NoPadding);
         TextRenderer.DrawText(g, "°C", Theme.FontUnit, new Rectangle(14 + bigSize.Width + 4, 50, 30, 20), Theme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-        string dutyCap = Loc.T("FAN ", "VENTILO ");
+        string dutyCap = Rpm >= 0 ? "" : Loc.T("FAN ", "VENTILO "); // avec les tr/min, la place manque et le sens est evident
         TextRenderer.DrawText(g, dutyCap, Theme.FontSmall, new Rectangle(16, 78, 80, 16), Theme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         Size capSize = TextRenderer.MeasureText(g, dutyCap, Theme.FontSmall, new Size(200, 50), TextFormatFlags.NoPadding);
-        TextRenderer.DrawText(g, Duty + " %", Theme.FontSmallBold, new Rectangle(16 + capSize.Width, 78, 80, 16), Theme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(g, Duty + " %" + (Rpm < 0 ? "" : " · " + Rpm + Loc.T(" RPM", " tr/min")), Theme.FontSmallBold, new Rectangle(16 + capSize.Width, 78, Width - 24 - capSize.Width, 16), Theme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
         var bar = new RectangleF(16f, Height - 17f, Width - 32f, 3f);
         using (var bg = new SolidBrush(Theme.Track)) g.FillRectangle(bg, bar);
@@ -512,7 +364,7 @@ class ModeButton : FlatControl
             using (var fill = new SolidBrush(bg)) g.FillPath(fill, path);
             using (var pen = new Pen(bd, 1f)) g.DrawPath(pen, path);
         }
-        TextRenderer.DrawText(g, Text, Theme.FontBtn, ClientRectangle, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        TextRenderer.DrawText(g, Text, Theme.FontBtn, ClientRectangle, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 }
 
@@ -723,7 +575,7 @@ class PresetSelector : FlatControl
         p.Picked = delegate(string name) { if (Picked != null) Picked(name); };
         popup = p;
         p.FormClosed += delegate { popup = null; lastClosed = Environment.TickCount; };
-        p.Show();
+        p.Show(FindForm());
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -1211,6 +1063,8 @@ class MainForm : Form
     Toggle toggleStartup, toggleLinked;
     PresetSelector selector;
     CurveEditor curve;
+    HistoryGraph history;
+    ModeButton btnAuto;
     System.Windows.Forms.Timer timer;
 
     readonly FanChannel fanCpu = new FanChannel(1), fanGpu = new FanChannel(2);
@@ -1218,7 +1072,18 @@ class MainForm : Form
     int suspendedTicks;
 
     List<Preset> presets = new List<Preset>();
-    string activePreset;
+    string activePreset;            // preset affiche et applique
+
+    // choix de l'utilisateur, memorise et retrouve quand aucun profil automatique n'est actif
+    Mode baseMode;
+    string basePreset;
+    readonly AutoRules auto = new AutoRules();
+    AutoRule activeRule;            // null = aucun profil automatique en cours
+    bool ruleOverridden;            // l'utilisateur a change de mode a la main pendant le profil
+    bool hotkeys = Settings.GetBool("Raccourcis", true);
+    string hotkeyProblem;
+    bool stallNotified;
+    int tickCount;
 
     NotifyIcon tray;
     ContextMenuStrip trayMenu;
@@ -1232,17 +1097,20 @@ class MainForm : Form
     static extern int RegisterWindowMessage(string msg);
     [DllImport("user32.dll")]
     static extern bool ChangeWindowMessageFilterEx(IntPtr hwnd, int msg, int action, IntPtr changeInfo);
-    public static readonly int WM_SHOWME = RegisterWindowMessage("FanControlShowWindow");
+    [DllImport("user32.dll")]
+    static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint vk);
+    [DllImport("user32.dll")]
+    static extern bool UnregisterHotKey(IntPtr hwnd, int id);
+    public static readonly int WM_SHOWME = RegisterWindowMessage(App.MutexName == "FanControlSingleInstance" ? "FanControlShowWindow" : App.Name + "ShowWindow");
 
     public MainForm()
     {
         Current = this;
         startHidden = Array.IndexOf(Environment.GetCommandLineArgs(), "--tray") >= 0;
         linkedFans = Settings.GetBool(SettingLinked, false);
-        Loc.Fr = Settings.GetInt("Langue", 0) == 1; // anglais par defaut, francais si choisi
 
-        Text = "FanControl";
-        ClientSize = new Size(440, 500);
+        Text = App.Name;
+        ClientSize = new Size(440, 640);
         BackColor = Theme.Bg;
         ForeColor = Theme.TextPrimary;
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -1252,7 +1120,7 @@ class MainForm : Form
         Icon = LoadAppIcon();
 
         var accent = new Label { BackColor = Theme.Accent, Location = new Point(20, 16), Size = new Size(5, 22) };
-        var lblTitle = new Label { Text = "FAN CONTROL", Font = Theme.FontTitle, ForeColor = Theme.TextPrimary, BackColor = Color.Transparent, AutoSize = true, Location = new Point(34, 13) };
+        var lblTitle = new Label { Text = "CLEVO VANE", Font = Theme.FontTitle, ForeColor = Theme.TextPrimary, BackColor = Color.Transparent, AutoSize = true, Location = new Point(34, 13) };
         badge = new Badge(228, 14);
         langSwitch = new LangSwitch(346, 14, 70, 28);
         langSwitch.Fr = Loc.Fr;
@@ -1264,9 +1132,9 @@ class MainForm : Form
         btnEco = new ModeButton(Loc.T("ECO", "ÉCO"), 24, 194, 126, 44);
         btnPerso = new ModeButton(Loc.T("CUSTOM", "PERSO"), 157, 194, 126, 44);
         btnMax = new ModeButton("MAX", 290, 194, 126, 44);
-        btnEco.Click += delegate { SetMode(Mode.Eco); };
-        btnPerso.Click += delegate { SetMode(Mode.Perso); };
-        btnMax.Click += delegate { SetMode(Mode.Max); };
+        btnEco.Click += delegate { UserMode(Mode.Eco); };
+        btnPerso.Click += delegate { UserMode(Mode.Perso); };
+        btnMax.Click += delegate { UserMode(Mode.Max); };
 
         selector = new PresetSelector(24, 250, 224, 34);
         btnNewPreset = new ModeButton(Loc.T("NEW", "NOUVEAU"), 256, 250, 84, 34);
@@ -1276,30 +1144,35 @@ class MainForm : Form
 
         curve = new CurveEditor(24, 296, 392, 150);
         LoadPresets();
+        auto.Load();
+        history = new HistoryGraph(24, 454, 392, 104);
         selector.Picked = delegate(string name) { ApplyPreset(name); };
         curve.Edited += delegate
         {
             Preset cur = FindPreset(activePreset);
             if (cur != null) cur.Duties = (int[])curve.Duties.Clone();
-            if (mode != Mode.Perso) SetMode(Mode.Perso);
+            if (mode != Mode.Perso) { basePreset = activePreset; UserMode(Mode.Perso); }
             else ApplyDuty(true); // retour immediat pendant le reglage
         };
         curve.EditCommitted += delegate { SavePresets(); };
 
         startWithWindows = ReadStartWithWindows();
-        toggleStartup = new Toggle(24, 462, 226, 24);
+        toggleStartup = new Toggle(24, 566, 226, 24);
         toggleStartup.Text = Loc.T("START WITH WINDOWS", "DÉMARRER AVEC WINDOWS");
         toggleStartup.On = startWithWindows;
         toggleStartup.Toggled = delegate(bool on) { SetStartWithWindows(on); };
         // l'exe a ete deplace depuis l'activation : on remet le bon chemin dans le registre
         if (startWithWindows && !string.Equals(ReadRunValue(), RunCommand(), StringComparison.OrdinalIgnoreCase)) SetStartWithWindows(true);
 
-        toggleLinked = new Toggle(262, 462, 154, 24);
+        toggleLinked = new Toggle(262, 566, 154, 24);
         toggleLinked.Text = Loc.T("LINKED FANS", "VENTILOS LIÉS");
         toggleLinked.On = linkedFans;
         toggleLinked.Toggled = delegate(bool on) { SetLinkedFans(on); };
 
-        Controls.AddRange(new Control[] { accent, lblTitle, badge, langSwitch, cardCpu, cardGpu, btnEco, btnPerso, btnMax, selector, btnNewPreset, btnDelPreset, curve, toggleStartup, toggleLinked });
+        btnAuto = new ModeButton("", 24, 598, 392, 30);
+        btnAuto.Click += delegate { ShowAutoForm(); };
+
+        Controls.AddRange(new Control[] { accent, lblTitle, badge, langSwitch, cardCpu, cardGpu, btnEco, btnPerso, btnMax, selector, btnNewPreset, btnDelPreset, curve, history, toggleStartup, toggleLinked, btnAuto });
 
         InitTray();
         UpdateTrayMenu();
@@ -1320,7 +1193,7 @@ class MainForm : Form
                 if (!balloonShown)
                 {
                     balloonShown = true;
-                    tray.ShowBalloonTip(2500, "FanControl", Loc.T("Running in the background. Right-click the icon to quit.", "Tourne en arrière-plan. Clic droit sur l'icône pour quitter."), ToolTipIcon.None);
+                    tray.ShowBalloonTip(2500, App.Name, Loc.T("Running in the background. Right-click the icon to quit.", "Tourne en arrière-plan. Clic droit sur l'icône pour quitter."), ToolTipIcon.None);
                 }
                 return;
             }
@@ -1335,16 +1208,20 @@ class MainForm : Form
         fanCpu.Read();
         fanGpu.Read();
         UpdateSafetyState();
-        SetMode(Mode.Perso);
+        int last = Settings.GetInt("Mode", (int)Mode.Perso);
+        baseMode = last >= 0 && last <= 2 ? (Mode)last : Mode.Perso;
+        SetMode(baseMode);
+        auto.Scan();
+        UpdateAutoButton();
         timer.Start();
     }
 
     // icone multi-tailles embarquee dans l'exe (16 px nette dans la zone de notification, 256 px pour l'explorateur)
-    static Icon LoadAppIcon()
+    public static Icon LoadAppIcon()
     {
         try
         {
-            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("FanControl.fan.ico"))
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("ClevoVane.fan.ico"))
                 if (s != null) return new Icon(s);
         }
         catch (Exception ex) { Log.Write("icone embarquee", ex); }
@@ -1366,6 +1243,16 @@ class MainForm : Form
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == WM_SHOWME) { ShowFromTray(); return; }
+        if (m.Msg == 0x0312) // WM_HOTKEY
+        {
+            int id = (int)m.WParam;
+            if (id >= 1 && id <= 3 && !restored)
+            {
+                UserMode((Mode)(id - 1));
+                Osd.Flash(ModeName(mode));
+            }
+            return;
+        }
         base.WndProc(ref m);
     }
 
@@ -1383,6 +1270,93 @@ class MainForm : Form
         ApplyDarkTitle();
         // laisse passer le message "affiche-toi" meme si cette instance tourne en admin et l'autre non (UIPI)
         try { ChangeWindowMessageFilterEx(Handle, WM_SHOWME, 1, IntPtr.Zero); } catch { }
+        RegisterHotkeys();
+    }
+
+    // Ctrl+Alt+F9/F10/F11 (et pas Ctrl+Alt+chiffre : c'est AltGr+chiffre sur un clavier francais)
+    void RegisterHotkeys()
+    {
+        hotkeyProblem = null;
+        for (int i = 1; i <= 3; i++)
+        {
+            UnregisterHotKey(Handle, i);
+            if (hotkeys && !RegisterHotKey(Handle, i, 0x4000 | 0x0002 | 0x0001, (uint)(Keys.F8 + i))) // NOREPEAT | CONTROL | ALT
+                hotkeyProblem = (hotkeyProblem == null ? "" : hotkeyProblem + ", ") + "Ctrl+Alt+F" + (8 + i);
+        }
+        if (hotkeyProblem != null)
+        {
+            hotkeyProblem = Loc.T("Already used by another program: ", "Déjà pris par un autre logiciel : ") + hotkeyProblem;
+            Log.Write(hotkeyProblem, null);
+        }
+    }
+
+    static string ModeName(Mode m)
+    {
+        return m == Mode.Eco ? Loc.T("ECO", "ÉCO") : m == Mode.Perso ? Loc.T("CUSTOM", "PERSO") : "MAX";
+    }
+
+    // ---------- profils automatiques ----------
+    void ShowAutoForm()
+    {
+        using (var f = new AutoForm(auto, Names(), hotkeys, hotkeyProblem, delegate(bool on)
+        {
+            hotkeys = on;
+            Settings.SetBool("Raccourcis", on);
+            RegisterHotkeys();
+        })) f.ShowDialog(this);
+        auto.Scan();
+    }
+
+    static bool SameRule(AutoRule a, AutoRule b)
+    {
+        if (a == null || b == null) return a == b;
+        return a.Exe == b.Exe && a.Target == b.Target;
+    }
+
+    // n'agit que lorsque la situation change : un choix fait a la main reste jusqu'au prochain changement
+    void EvaluateAuto()
+    {
+        AutoRule r = auto.PickNow();
+        if (SameRule(r, activeRule)) return;
+        activeRule = r;
+        ruleOverridden = false;
+        if (r == null) { ActivatePreset(FindPreset(basePreset)); SetMode(baseMode); }
+        else if (r.Target == AutoRule.Eco) SetMode(Mode.Eco);
+        else if (r.Target == AutoRule.Max) SetMode(Mode.Max);
+        else
+        {
+            ActivatePreset(FindPreset(r.Target.Substring(AutoRule.PresetPrefix.Length)));
+            SetMode(Mode.Perso);
+        }
+        UpdateAutoButton();
+    }
+
+    void UpdateAutoButton()
+    {
+        string t = Loc.T("AUTO PROFILES", "PROFILS AUTO");
+        if (activeRule != null)
+            t += " · " + (activeRule.Exe.Length > 0 ? activeRule.Exe : Loc.T("battery", "batterie")) + " → "
+                + (ruleOverridden ? Loc.T("manual", "manuel") : AutoRule.Label(activeRule.Target));
+        btnAuto.Text = t;
+        btnAuto.SetActive(activeRule != null && !ruleOverridden);
+        btnAuto.Invalidate();
+    }
+
+    // changement demande par l'utilisateur (bouton, menu, raccourci) : memorise
+    void UserMode(Mode m)
+    {
+        baseMode = m;
+        Settings.SetInt("Mode", (int)m);
+        if (activeRule != null) { ruleOverridden = true; UpdateAutoButton(); }
+        SetMode(m);
+    }
+
+    void ActivatePreset(Preset p)
+    {
+        if (p == null) return;
+        activePreset = p.Name;
+        curve.LoadDuties((int[])p.Duties.Clone());
+        selector.SetPresets(Names(), activePreset);
     }
 
     protected override void OnShown(EventArgs e)
@@ -1409,7 +1383,7 @@ class MainForm : Form
     {
         tray = new NotifyIcon();
         tray.Icon = Icon ?? SystemIcons.Application;
-        tray.Text = "FanControl";
+        tray.Text = App.Name;
         tray.Visible = true;
         tray.DoubleClick += delegate { ShowFromTray(); };
 
@@ -1421,10 +1395,10 @@ class MainForm : Form
         trayMenu.BackColor = Theme.Panel;
         trayMenu.ForeColor = Theme.TextPrimary;
 
-        miOpen = MakeTrayItem(Loc.T("OPEN FANCONTROL", "OUVRIR FANCONTROL"), delegate { ShowFromTray(); });
-        miEco = MakeTrayItem(Loc.T("ECO", "ÉCO"), delegate { SetMode(Mode.Eco); });
-        miPerso = MakeTrayItem(Loc.T("CUSTOM", "PERSO"), delegate { SetMode(Mode.Perso); });
-        miMax = MakeTrayItem("MAX", delegate { SetMode(Mode.Max); });
+        miOpen = MakeTrayItem(Loc.T("OPEN CLEVOVANE", "OUVRIR CLEVOVANE"), delegate { ShowFromTray(); });
+        miEco = MakeTrayItem(Loc.T("ECO", "ÉCO"), delegate { UserMode(Mode.Eco); });
+        miPerso = MakeTrayItem(Loc.T("CUSTOM", "PERSO"), delegate { UserMode(Mode.Perso); });
+        miMax = MakeTrayItem("MAX", delegate { UserMode(Mode.Max); });
         miLinked = MakeTrayItem(Loc.T("LINKED FANS", "VENTILOS LIÉS"), delegate { SetLinkedFans(!linkedFans); });
         miStartup = MakeTrayItem(Loc.T("START WITH WINDOWS", "DÉMARRER AVEC WINDOWS"), delegate { SetStartWithWindows(!startWithWindows); });
         miQuit = MakeTrayItem(Loc.T("QUIT", "QUITTER"), delegate { exiting = true; Close(); });
@@ -1473,10 +1447,10 @@ class MainForm : Form
     void UpdateTrayTip()
     {
         if (tray == null) return;
-        string tip = "FanControl · " + (mode == Mode.Eco ? Loc.T("Eco", "Éco") : mode == Mode.Perso ? Loc.T("Custom", "Perso") : "MAX")
+        string tip = App.Name + " · " + (mode == Mode.Eco ? Loc.T("Eco", "Éco") : mode == Mode.Perso ? Loc.T("Custom", "Perso") : "MAX")
             + " · CPU " + (fanCpu.Faulty ? "?" : fanCpu.Temp + "°C")
             + " · GPU " + (fanGpu.Faulty ? "?" : fanGpu.Temp + "°C")
-            + (mode == Mode.Perso && critical && !SensorFault ? Loc.T(" · SAFE", " · SÉCU") : "");
+            + (fanCpu.Stalled || fanGpu.Stalled ? Loc.T(" · FAN!", " · VENTILO!") : mode == Mode.Perso && critical && !SensorFault ? Loc.T(" · SAFE", " · SÉCU") : "");
         if (tip.Length > 63) tip = tip.Substring(0, 63);
         if (tip == lastTip) return;
         lastTip = tip;
@@ -1493,7 +1467,7 @@ class MainForm : Form
         try
         {
             using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
-                return k == null ? null : k.GetValue("FanControl") as string;
+                return k == null ? null : k.GetValue(App.Name) as string;
         }
         catch { return null; }
     }
@@ -1507,15 +1481,15 @@ class MainForm : Form
             using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true))
             {
                 if (k == null) return;
-                if (on) k.SetValue("FanControl", RunCommand());
-                else k.DeleteValue("FanControl", false);
+                if (on) k.SetValue(App.Name, RunCommand());
+                else k.DeleteValue(App.Name, false);
             }
             startWithWindows = on;
         }
         catch (Exception ex)
         {
             Log.Write("demarrage auto", ex);
-            MessageBox.Show(this, Loc.T("Unable to change the startup setting: ", "Impossible de modifier le démarrage automatique : ") + ex.Message, "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, Loc.T("Unable to change the startup setting: ", "Impossible de modifier le démarrage automatique : ") + ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             startWithWindows = ReadStartWithWindows();
         }
         toggleStartup.On = startWithWindows;
@@ -1550,7 +1524,7 @@ class MainForm : Form
         btnDelPreset.Text = Loc.T("DELETE", "SUPPR.");
         toggleStartup.Text = Loc.T("START WITH WINDOWS", "DÉMARRER AVEC WINDOWS");
         toggleLinked.Text = Loc.T("LINKED FANS", "VENTILOS LIÉS");
-        miOpen.Text = Loc.T("OPEN FANCONTROL", "OUVRIR FANCONTROL");
+        miOpen.Text = Loc.T("OPEN CLEVOVANE", "OUVRIR CLEVOVANE");
         miEco.Text = Loc.T("ECO", "ÉCO");
         miPerso.Text = Loc.T("CUSTOM", "PERSO");
         miLinked.Text = Loc.T("LINKED FANS", "VENTILOS LIÉS");
@@ -1560,6 +1534,9 @@ class MainForm : Form
         btnEco.Invalidate(); btnPerso.Invalidate(); btnMax.Invalidate(); btnNewPreset.Invalidate(); btnDelPreset.Invalidate();
         toggleStartup.Invalidate(); toggleLinked.Invalidate();
         cardCpu.Invalidate(); cardGpu.Invalidate(); curve.Invalidate();
+        history.Invalidate();
+        RegisterHotkeys(); // le message d'erreur eventuel depend de la langue
+        UpdateAutoButton();
         lastTip = null;
         UpdateTrayMenu();
         UpdateDisplay();
@@ -1637,10 +1614,11 @@ class MainForm : Form
         }
         if (FindPreset(activePreset) == null) activePreset = presets[0].Name;
 
+        basePreset = activePreset;
         Preset active = FindPreset(activePreset);
         curve.LoadDuties((int[])active.Duties.Clone());
         selector.SetPresets(Names(), activePreset);
-        if (migrated) SavePresets(); // recopie vers %AppData%\FanControl
+        if (migrated) SavePresets(); // recopie vers %AppData%
     }
 
     void SavePresets()
@@ -1650,14 +1628,11 @@ class MainForm : Form
             Preset cur = FindPreset(activePreset);
             if (cur != null) cur.Duties = (int[])curve.Duties.Clone();
             var sb = new StringBuilder();
+            Preset chosen = FindPreset(basePreset); // et non celui qu'un profil automatique a active
             foreach (Preset p in presets)
-                sb.AppendLine((p == cur ? "*" : "") + p.Name + "=" + string.Join(",", Array.ConvertAll(p.Duties, d => d.ToString())));
+                sb.AppendLine((p == chosen ? "*" : "") + p.Name + "=" + string.Join(",", Array.ConvertAll(p.Duties, d => d.ToString())));
 
-            // ecriture atomique : fichier temporaire puis remplacement (une coupure ne laisse jamais un fichier a moitie ecrit)
-            string path = PresetsPath(), tmp = path + ".tmp";
-            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-            if (File.Exists(path)) File.Replace(tmp, path, null);
-            else File.Move(tmp, path);
+            AppPaths.WriteAtomic(PresetsPath(), sb.ToString());
         }
         catch (Exception ex) { Log.Write("sauvegarde des presets", ex); }
     }
@@ -1691,11 +1666,9 @@ class MainForm : Form
     {
         Preset p = FindPreset(name);
         if (p == null) return;
-        activePreset = p.Name;
-        curve.LoadDuties((int[])p.Duties.Clone());
-        selector.SetPresets(Names(), activePreset);
-        if (mode != Mode.Perso) SetMode(Mode.Perso);
-        else ApplyDuty(false);
+        ActivatePreset(p);
+        basePreset = activePreset;
+        UserMode(Mode.Perso);
         SavePresets();
     }
 
@@ -1710,12 +1683,12 @@ class MainForm : Form
             if (name.Length == 0) return;
             string problem = NameProblem(name);
             if (problem == null) break;
-            MessageBox.Show(this, problem, "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, problem, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         presets.Add(new Preset { Name = name, Duties = (int[])curve.Duties.Clone() });
-        activePreset = name;
+        activePreset = basePreset = name;
         selector.SetPresets(Names(), activePreset);
-        if (mode != Mode.Perso) SetMode(Mode.Perso);
+        UserMode(Mode.Perso);
         SavePresets();
     }
 
@@ -1723,20 +1696,22 @@ class MainForm : Form
     {
         if (presets.Count <= 1)
         {
-            MessageBox.Show(this, Loc.T("At least one preset is required.", "Il faut au moins un preset."), "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, Loc.T("At least one preset is required.", "Il faut au moins un preset."), App.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         Preset cur = FindPreset(activePreset);
         if (cur == null) return;
-        if (MessageBox.Show(this, Loc.T("Delete preset “" + cur.Name + "”?", "Supprimer le preset « " + cur.Name + " » ?"), "FanControl", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        string target = AutoRule.PresetPrefix + cur.Name;
+        int used = auto.Items.FindAll(delegate(AutoRule a) { return a.Target == target; }).Count;
+        string warn = used == 0 ? "" : Loc.T("\n\nAutomatic profiles using it will be removed too: ", "\n\nProfils automatiques qui l'utilisent, retirés aussi : ") + used;
+        if (MessageBox.Show(this, Loc.T("Delete preset “" + cur.Name + "”?", "Supprimer le preset « " + cur.Name + " » ?") + warn, App.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         int idx = presets.IndexOf(cur);
         presets.Remove(cur);
         Preset next = presets[Math.Min(idx, presets.Count - 1)];
-        activePreset = next.Name;
-        curve.LoadDuties((int[])next.Duties.Clone());
-        selector.SetPresets(Names(), activePreset);
-        if (mode != Mode.Perso) SetMode(Mode.Perso);
-        else ApplyDuty(false);
+        if (used > 0) { auto.Items.RemoveAll(delegate(AutoRule a) { return a.Target == target; }); auto.Save(); }
+        ActivatePreset(next);
+        basePreset = activePreset;
+        UserMode(Mode.Perso);
         SavePresets();
     }
 
@@ -1746,7 +1721,7 @@ class MainForm : Form
     void SetMode(Mode m)
     {
         mode = m;
-        SetTurbo(m != Mode.Eco);
+        Turbo.Set(m != Mode.Eco);
         ApplyDuty(false);
 
         btnEco.SetActive(m == Mode.Eco);
@@ -1797,7 +1772,7 @@ class MainForm : Form
         {
             faultNotified = true;
             Log.Write("lecture des temperatures impossible : retour au controle automatique", null);
-            tray.ShowBalloonTip(4000, "FanControl", Loc.T("Temperatures unreadable: fans handed back to automatic control.", "Températures illisibles : les ventilateurs sont rendus au contrôle automatique."), ToolTipIcon.Warning);
+            tray.ShowBalloonTip(4000, App.Name, Loc.T("Temperatures unreadable: fans handed back to automatic control.", "Températures illisibles : les ventilateurs sont rendus au contrôle automatique."), ToolTipIcon.Warning);
         }
     }
 
@@ -1811,8 +1786,9 @@ class MainForm : Form
 
     void UpdateDisplay()
     {
-        cardCpu.Set(fanCpu.Temp, fanCpu.DutyPercent, fanCpu.Faulty);
-        cardGpu.Set(fanGpu.Temp, fanGpu.DutyPercent, fanGpu.Faulty);
+        cardCpu.Set(fanCpu);
+        cardGpu.Set(fanGpu);
+        badge.Set(Turbo.IsOn); // etat reel lu dans Windows
         curve.SetState(mode != Mode.Perso, mode == Mode.Perso && !SensorFault, fanCpu.Temp, fanGpu.Temp, CurveStatus());
         UpdateTrayTip();
     }
@@ -1825,8 +1801,32 @@ class MainForm : Form
         UpdateSafetyState();
         // filet de securite si l'evenement "reveil" n'est jamais arrive
         if (suspended && ++suspendedTicks > 120) { suspended = false; fanCpu.Reset(); fanGpu.Reset(); }
+        tickCount++;
+        if (tickCount % 2 == 0) // toutes les secondes
+        {
+            fanCpu.ReadRpm();
+            fanGpu.ReadRpm();
+            CheckStall();
+            history.Add(fanCpu.Faulty ? -1 : fanCpu.Temp, fanGpu.Faulty ? -1 : fanGpu.Temp, fanCpu.DutyPercent, fanGpu.DutyPercent);
+        }
+        if (tickCount % 6 == 0) { EvaluateAuto(); auto.Scan(); } // toutes les 3 s
+        if (tickCount % 20 == 0) { Turbo.Refresh(); Watchdog.Check(); } // toutes les 10 s
         ApplyDuty(false);
         UpdateDisplay();
+    }
+
+    void CheckStall()
+    {
+        bool stalled = fanCpu.Stalled || fanGpu.Stalled;
+        if (stalled && !stallNotified)
+        {
+            string which = fanCpu.Stalled && fanGpu.Stalled ? "CPU + GPU" : fanCpu.Stalled ? "CPU" : "GPU";
+            Log.Write("ventilateur arrete alors qu'il devrait tourner : " + which, null);
+            tray.ShowBalloonTip(10000, App.Name, Loc.T(
+                which + " fan is not spinning! Stop heavy use and check it.",
+                "Le ventilateur " + which + " ne tourne pas ! Arrête les jeux et vérifie-le."), ToolTipIcon.Error);
+        }
+        stallNotified = stalled;
     }
 
     // veille : l'EC garde la main pendant la mise en veille et le reveil, puis on reecrit tout
@@ -1854,15 +1854,9 @@ class MainForm : Form
             suspended = false;
             fanCpu.Reset();
             fanGpu.Reset();
+            history.AddGap();
             ApplyDuty(true);
         }
-    }
-
-    // turbo coupé = état maxi processeur 99 % (désactive le boost), 100 % sinon ; la valeur d'origine revient à la fermeture
-    void SetTurbo(bool on)
-    {
-        Turbo.Set(on);
-        badge.Set(on);
     }
 
     void Restore()
@@ -1876,6 +1870,7 @@ class MainForm : Form
         Ec.SetFanDutyAuto(1);
         Ec.SetFanDutyAuto(2);
         Turbo.RestoreOriginal();
+        Watchdog.SignalClean(); // tout est remis : le chien de garde n'a rien a faire
     }
 }
 
@@ -1888,8 +1883,9 @@ static class Program
     static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
 
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
+        if (Watchdog.HandleArgs(args)) return;
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         // toute erreur imprevue passe par Crash() : ventilos rendus a l'EC avant de quitter
@@ -1898,7 +1894,7 @@ static class Program
         AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Crash(e.ExceptionObject as Exception); };
 
         bool createdNew;
-        using (var mutex = new Mutex(true, "FanControlSingleInstance", out createdNew))
+        using (var mutex = new Mutex(true, App.MutexName, out createdNew))
         {
             if (!createdNew)
             {
@@ -1906,13 +1902,15 @@ static class Program
                 PostMessage((IntPtr)0xFFFF, MainForm.WM_SHOWME, IntPtr.Zero, IntPtr.Zero);
                 return;
             }
+            App.MigrateFromFanControl();
+            Loc.Load();
             if (!Ec.InitIo())
             {
-                MessageBox.Show(Loc.T("Cannot initialize EC access (ClevoEcInfo.dll / zntport driver).", "Impossible d'initialiser l'accès EC (ClevoEcInfo.dll / pilote zntport)."), "FanControl");
+                MessageBox.Show(Loc.T("Cannot initialize EC access (ClevoEcInfo.dll / zntport driver).", "Impossible d'initialiser l'accès EC (ClevoEcInfo.dll / pilote zntport)."), App.Name);
                 return;
             }
             EcReady = true;
-            Turbo.Init();
+            Watchdog.Start();
             Application.Run(new MainForm());
         }
     }
@@ -1924,15 +1922,15 @@ static class Program
         {
             try { Ec.SetFanDutyAuto(1); Ec.SetFanDutyAuto(2); } catch { }
         }
-        try { Turbo.RestoreOriginal(); } catch { }
+        try { Turbo.RestoreOriginal(); Watchdog.SignalClean(); } catch { }
         Log.Write("PLANTAGE", ex);
         try { if (MainForm.Current != null) MainForm.Current.HideTrayIcon(); } catch { }
         try
         {
             MessageBox.Show(Loc.T(
-                    "FanControl encountered an error and stopped.\n\nFans have been handed back to automatic control and turbo restored.\n\nDetails: " + Log.FilePath,
-                    "FanControl a rencontré une erreur et s'est arrêté.\n\nLes ventilateurs ont été rendus au contrôle automatique et le turbo remis comme avant.\n\nDétails : " + Log.FilePath),
-                "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    App.Name + " encountered an error and stopped.\n\nFans have been handed back to automatic control and turbo restored.\n\nDetails: " + Log.FilePath,
+                    App.Name + " a rencontré une erreur et s'est arrêté.\n\nLes ventilateurs ont été rendus au contrôle automatique et le turbo remis comme avant.\n\nDétails : " + Log.FilePath),
+                App.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         catch { }
         Environment.Exit(1);
