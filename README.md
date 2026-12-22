@@ -2,11 +2,11 @@
 
 Contrôle des ventilateurs pour portable **Clevo** — petite application Windows 10/11 en C# (WinForms, .NET Framework 4.x, x86), sans installation, qui vit dans la zone de notification et pilote les ventilateurs directement via l'EC Clevo (`ClevoEcInfo.dll`).
 
-![Fenêtre principale — mode PERSO](docs/captures/01-principal-perso.png)
+![Fenêtre principale — mode CUSTOM, interface anglaise par défaut](docs/captures/01-principal-perso.png)
 
 ## Aperçu
 
-| Mode ÉCO (ventilos auto + turbo coupé) | Presets de courbe |
+| Mode ÉCO / ECO (ventilos auto + turbo coupé) | Presets de courbe |
 |---|---|
 | ![Mode ÉCO](docs/captures/02-mode-eco.png) | ![Presets](docs/captures/03-presets.png) |
 
@@ -14,18 +14,28 @@ Contrôle des ventilateurs pour portable **Clevo** — petite application Window
 |---|---|
 | ![Menu tray](docs/captures/04-menu-tray.png) | ![Icône tray](docs/captures/05-icone-tray.png) |
 
+| Interface en français (bouton FR) |
+|---|
+| ![Interface française](docs/captures/06-francais.png) |
+
 ![Icône en toutes tailles](outils/apercu_icone.png)
 
 ## Fonctionnalités
 
 ### Trois modes
 
-- **ÉCO** — les ventilateurs sont rendus à l'EC (courbe automatique du constructeur) et le turbo est coupé (`PROCTHROTTLEMAX` à 99 % au lieu de 100 % → plafond ~2 GHz au lieu de ~3,7 GHz). Badge `TURBO OFF`.
-- **PERSO** — applique une **courbe personnalisée** à chaque ventilateur selon sa propre température :
+- **ÉCO** (EN : `ECO`) — les ventilateurs sont rendus à l'EC (courbe automatique du constructeur) et le turbo est coupé (`PROCTHROTTLEMAX` à 99 % au lieu de 100 % → plafond ~2 GHz au lieu de ~3,7 GHz). Badge `TURBO OFF`.
+- **PERSO** (EN : `CUSTOM`) — applique une **courbe personnalisée** à chaque ventilateur selon sa propre température :
   - 8 points réglables : 30, 40, 50, 60, 70, 80, 90, 100 °C (20 % à 100 %, interpolation linéaire) ;
   - les ventilos montent immédiatement mais **redescendent progressivement** (4 %/s max) pour éviter le yo-yo ;
   - marqueurs live sur la courbe (position = température actuelle → vitesse appliquée).
 - **MAX** — les deux ventilateurs à 100 %, turbo actif.
+
+### Langue de l'interface
+
+- **Français / anglais** — bouton **FR | EN** en haut à droite de la fenêtre ; **l'anglais est activé par défaut**.
+- Le choix s'applique immédiatement à toute l'interface (modes, courbe, presets, interrupteurs, menu de l'icône, notifications, dialogues) et est mémorisé dans le registre (`HKCU\Software\FanControl\Langue`).
+- Les noms des presets par défaut créés au premier lancement suivent la langue active : `Balanced` / `Quiet` / `Performance` en anglais, `Équilibré` / `Silencieux` / `Performant` en français.
 
 ### Courbe et presets
 
@@ -34,13 +44,13 @@ Contrôle des ventilateurs pour portable **Clevo** — petite application Window
 - **VENTILOS LIÉS** : les deux ventilateurs suivent la plus chaude des deux températures.
 - Fichier `presets.txt` dans `%AppData%\FanControl\` (écriture atomique : fichier temporaire puis remplacement).
 
-Presets fournis par défaut :
+Presets fournis par défaut (noms selon la langue au premier lancement — anglais par défaut) :
 
-| Preset | 30 °C | 40 °C | 50 °C | 60 °C | 70 °C | 80 °C | 90 °C | 100 °C |
+| Preset (FR / EN) | 30 °C | 40 °C | 50 °C | 60 °C | 70 °C | 80 °C | 90 °C | 100 °C |
 |---|---|---|---|---|---|---|---|---|
-| **Équilibré** | 20 % | 20 % | 30 % | 40 % | 55 % | 80 % | 100 % | 100 % |
-| Silencieux | 20 % | 20 % | 20 % | 25 % | 35 % | 55 % | 80 % | 100 % |
-| Performant | 30 % | 35 % | 45 % | 60 % | 80 % | 100 % | 100 % | 100 % |
+| **Équilibré / Balanced** | 20 % | 20 % | 30 % | 40 % | 55 % | 80 % | 100 % | 100 % |
+| Silencieux / Quiet | 20 % | 20 % | 20 % | 25 % | 35 % | 55 % | 80 % | 100 % |
+| Performant / Performance | 30 % | 35 % | 45 % | 60 % | 80 % | 100 % | 100 % | 100 % |
 
 ### Sécurité matérielle
 
@@ -167,7 +177,7 @@ GenererIcone.exe fan.ico apercu.png
 - `erreurs.log` — journal des erreurs (créé seulement en cas de problème) ;
 - `turbo-origine.txt` — valeur d'origine du turbo, présent uniquement tant que l'application a modifié le réglage.
 
-Réglages dans le registre : `HKCU\Software\FanControl\VentilosLies` et `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FanControl`.
+Réglages dans le registre : `HKCU\Software\FanControl\VentilosLies`, `HKCU\Software\FanControl\Langue` (0 = anglais, 1 = français) et `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FanControl`.
 
 ## Notes
 

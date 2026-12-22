@@ -97,6 +97,36 @@ static class Settings
         }
         catch (Exception ex) { Log.Write("registre " + name, ex); }
     }
+
+    public static int GetInt(string name, int def)
+    {
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(KeyPath))
+            {
+                object v = k == null ? null : k.GetValue(name);
+                return v is int ? (int)v : def;
+            }
+        }
+        catch { return def; }
+    }
+
+    public static void SetInt(string name, int value)
+    {
+        try
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(KeyPath))
+                k.SetValue(name, value, RegistryValueKind.DWord);
+        }
+        catch (Exception ex) { Log.Write("registre " + name, ex); }
+    }
+}
+
+// langue de l'interface : anglais par defaut, francais au choix
+static class Loc
+{
+    public static bool Fr;
+    public static string T(string en, string fr) { return Fr ? fr : en; }
 }
 
 // Turbo = "etat maximal du processeur" (PROCTHROTTLEMAX) du plan d'alimentation actif ; 99 % coupe le boost.
@@ -422,7 +452,7 @@ class TempCard : FlatControl
 
         TextRenderer.DrawText(g, Caption, Theme.FontLabel, new Rectangle(16, 10, Width - 32, 18), Theme.Accent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
         if (Fault)
-            TextRenderer.DrawText(g, "CAPTEUR ?", Theme.FontMicroBold, new Rectangle(16, 10, Width - 32, 18), Theme.Amber, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, Loc.T("SENSOR ?", "CAPTEUR ?"), Theme.FontMicroBold, new Rectangle(16, 10, Width - 32, 18), Theme.Amber, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
 
         Color tc = Fault ? Theme.DimLine : Theme.TempColor(Temp);
         string big = Fault ? "--" : Temp.ToString();
@@ -430,7 +460,7 @@ class TempCard : FlatControl
         Size bigSize = TextRenderer.MeasureText(g, big, Theme.FontTemp, new Size(400, 100), TextFormatFlags.NoPadding);
         TextRenderer.DrawText(g, "°C", Theme.FontUnit, new Rectangle(14 + bigSize.Width + 4, 50, 30, 20), Theme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-        const string dutyCap = "VENTILO ";
+        string dutyCap = Loc.T("FAN ", "VENTILO ");
         TextRenderer.DrawText(g, dutyCap, Theme.FontSmall, new Rectangle(16, 78, 80, 16), Theme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         Size capSize = TextRenderer.MeasureText(g, dutyCap, Theme.FontSmall, new Size(200, 50), TextFormatFlags.NoPadding);
         TextRenderer.DrawText(g, Duty + " %", Theme.FontSmallBold, new Rectangle(16 + capSize.Width, 78, 80, 16), Theme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
@@ -566,6 +596,78 @@ class Toggle : FlatControl
 
         Color fg = On ? Theme.TextPrimary : (hover || KeyboardFocus ? Color.White : Theme.TextSecondary);
         TextRenderer.DrawText(g, Text, Theme.FontBtn, new Rectangle(46, 0, Width - 46, Height), fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+    }
+}
+
+// selecteur de langue FR | EN (en haut a droite)
+class LangSwitch : FlatControl
+{
+    public bool Fr;
+    public Action<bool> Changed;
+    bool hoverFr, hoverEn;
+
+    public LangSwitch(int x, int y, int w, int h) : base(true)
+    {
+        Location = new Point(x, y);
+        Size = new Size(w, h);
+    }
+
+    RectangleF LeftRect() { return new RectangleF(2f, 2f, Width / 2f - 3f, Height - 4f); }
+    RectangleF RightRect() { return new RectangleF(Width / 2f + 1f, 2f, Width / 2f - 3f, Height - 4f); }
+
+    void Pick(bool fr)
+    {
+        if (Fr == fr) return;
+        Fr = fr;
+        Invalidate();
+        if (Changed != null) Changed(fr);
+    }
+
+    protected override void Press() { Pick(!Fr); }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button == MouseButtons.Left) Pick(e.X < Width / 2);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        bool l = e.X < Width / 2, r = !l;
+        if (l != hoverFr || r != hoverEn) { hoverFr = l; hoverEn = r; Invalidate(); }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        hoverFr = hoverEn = false;
+        base.OnMouseLeave(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Theme.Bg);
+
+        using (var path = Theme.Chamfer(Theme.Inset(Width, Height), 8f))
+        {
+            using (var fill = new SolidBrush(Theme.Panel)) g.FillPath(fill, path);
+            using (var pen = new Pen(KeyboardFocus ? Color.White : Theme.Border, 1f)) g.DrawPath(pen, path);
+        }
+        PaintSide(g, LeftRect(), "FR", Fr, hoverFr);
+        PaintSide(g, RightRect(), "EN", !Fr, hoverEn);
+    }
+
+    void PaintSide(Graphics g, RectangleF r, string label, bool active, bool hot)
+    {
+        using (var path = Theme.Chamfer(r, 6f))
+        {
+            using (var fill = new SolidBrush(active ? Theme.Accent : (hot ? Theme.PanelHover : Theme.Panel))) g.FillPath(fill, path);
+            if (!active && hot) using (var pen = new Pen(Theme.Accent, 1f)) g.DrawPath(pen, path);
+        }
+        Color fg = active ? Theme.OnAccent : (hot ? Color.White : Theme.TextSecondary);
+        TextRenderer.DrawText(g, label, Theme.FontBtn, Rectangle.Round(r), fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 }
 
@@ -740,12 +842,12 @@ class NameDialog : Form
         StartPosition = FormStartPosition.CenterParent;
         KeyPreview = true;
 
-        var lbl = new Label { Text = "NOM DU PRESET", Font = Theme.FontLabel, ForeColor = Theme.TextSecondary, BackColor = Color.Transparent, AutoSize = true, Location = new Point(20, 18) };
+        var lbl = new Label { Text = Loc.T("PRESET NAME", "NOM DU PRESET"), Font = Theme.FontLabel, ForeColor = Theme.TextSecondary, BackColor = Color.Transparent, AutoSize = true, Location = new Point(20, 18) };
         box = new TextBox { Location = new Point(20, 42), Size = new Size(280, 26), BackColor = Theme.Panel, ForeColor = Theme.TextPrimary, BorderStyle = BorderStyle.FixedSingle, Font = Theme.FontBtn, Text = initial, MaxLength = MaxLength };
-        var ok = new ModeButton("CRÉER", 208, 86, 92, 34);
+        var ok = new ModeButton(Loc.T("CREATE", "CRÉER"), 208, 86, 92, 34);
         ok.Active = true;
         ok.Click += delegate { DialogResult = DialogResult.OK; Close(); };
-        var cancel = new ModeButton("ANNULER", 104, 86, 96, 34);
+        var cancel = new ModeButton(Loc.T("CANCEL", "ANNULER"), 104, 86, 96, 34);
         cancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
 
         Controls.AddRange(new Control[] { lbl, box, cancel, ok });
@@ -952,8 +1054,8 @@ class CurveEditor : FlatControl
         Color lineColor = Dimmed ? Theme.DimLine : Theme.Accent;
         bool kb = KbVisible;
 
-        TextRenderer.DrawText(g, "COURBE", Theme.FontLabel, new Rectangle(16, 10, 120, 18), Dimmed ? Theme.TextMuted : Theme.Accent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-        string hint = status ?? (Dimmed ? "INACTIVE" : kb ? "← → POINT · ↑ ↓ VALEUR" : "GLISSE LES POINTS");
+        TextRenderer.DrawText(g, Loc.T("CURVE", "COURBE"), Theme.FontLabel, new Rectangle(16, 10, 120, 18), Dimmed ? Theme.TextMuted : Theme.Accent, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+        string hint = status ?? (Dimmed ? Loc.T("INACTIVE", "INACTIVE") : kb ? Loc.T("← → POINT · ↑ ↓ VALUE", "← → POINT · ↑ ↓ VALEUR") : Loc.T("DRAG THE POINTS", "GLISSE LES POINTS"));
         TextRenderer.DrawText(g, hint, status != null ? Theme.FontMicroBold : Theme.FontMicro, new Rectangle(Width - 216, 10, 200, 18), status != null ? Theme.Amber : Theme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
 
         // grille
@@ -1105,6 +1207,7 @@ class MainForm : Form
     TempCard cardCpu, cardGpu;
     ModeButton btnEco, btnPerso, btnMax, btnNewPreset, btnDelPreset;
     Badge badge;
+    LangSwitch langSwitch;
     Toggle toggleStartup, toggleLinked;
     PresetSelector selector;
     CurveEditor curve;
@@ -1119,7 +1222,7 @@ class MainForm : Form
 
     NotifyIcon tray;
     ContextMenuStrip trayMenu;
-    ToolStripMenuItem miEco, miPerso, miMax, miLinked, miStartup;
+    ToolStripMenuItem miOpen, miEco, miPerso, miMax, miLinked, miStartup, miQuit;
     bool exiting, balloonShown, startHidden, startWithWindows;
     string lastTip; // pour ne pas rafraichir le tooltip a chaque tick
 
@@ -1136,6 +1239,7 @@ class MainForm : Form
         Current = this;
         startHidden = Array.IndexOf(Environment.GetCommandLineArgs(), "--tray") >= 0;
         linkedFans = Settings.GetBool(SettingLinked, false);
+        Loc.Fr = Settings.GetInt("Langue", 0) == 1; // anglais par defaut, francais si choisi
 
         Text = "FanControl";
         ClientSize = new Size(440, 500);
@@ -1149,21 +1253,24 @@ class MainForm : Form
 
         var accent = new Label { BackColor = Theme.Accent, Location = new Point(20, 16), Size = new Size(5, 22) };
         var lblTitle = new Label { Text = "FAN CONTROL", Font = Theme.FontTitle, ForeColor = Theme.TextPrimary, BackColor = Color.Transparent, AutoSize = true, Location = new Point(34, 13) };
-        badge = new Badge(306, 14);
+        badge = new Badge(228, 14);
+        langSwitch = new LangSwitch(346, 14, 70, 28);
+        langSwitch.Fr = Loc.Fr;
+        langSwitch.Changed = delegate(bool fr) { SetLanguage(fr); };
 
         cardCpu = new TempCard("CPU", 24, 64);
         cardGpu = new TempCard("GPU", 226, 64);
 
-        btnEco = new ModeButton("ÉCO", 24, 194, 126, 44);
-        btnPerso = new ModeButton("PERSO", 157, 194, 126, 44);
+        btnEco = new ModeButton(Loc.T("ECO", "ÉCO"), 24, 194, 126, 44);
+        btnPerso = new ModeButton(Loc.T("CUSTOM", "PERSO"), 157, 194, 126, 44);
         btnMax = new ModeButton("MAX", 290, 194, 126, 44);
         btnEco.Click += delegate { SetMode(Mode.Eco); };
         btnPerso.Click += delegate { SetMode(Mode.Perso); };
         btnMax.Click += delegate { SetMode(Mode.Max); };
 
         selector = new PresetSelector(24, 250, 224, 34);
-        btnNewPreset = new ModeButton("NOUVEAU", 256, 250, 84, 34);
-        btnDelPreset = new ModeButton("SUPPR.", 348, 250, 68, 34);
+        btnNewPreset = new ModeButton(Loc.T("NEW", "NOUVEAU"), 256, 250, 84, 34);
+        btnDelPreset = new ModeButton(Loc.T("DELETE", "SUPPR."), 348, 250, 68, 34);
         btnNewPreset.Click += delegate { NewPreset(); };
         btnDelPreset.Click += delegate { DeletePreset(); };
 
@@ -1181,18 +1288,18 @@ class MainForm : Form
 
         startWithWindows = ReadStartWithWindows();
         toggleStartup = new Toggle(24, 462, 226, 24);
-        toggleStartup.Text = "DÉMARRER AVEC WINDOWS";
+        toggleStartup.Text = Loc.T("START WITH WINDOWS", "DÉMARRER AVEC WINDOWS");
         toggleStartup.On = startWithWindows;
         toggleStartup.Toggled = delegate(bool on) { SetStartWithWindows(on); };
         // l'exe a ete deplace depuis l'activation : on remet le bon chemin dans le registre
         if (startWithWindows && !string.Equals(ReadRunValue(), RunCommand(), StringComparison.OrdinalIgnoreCase)) SetStartWithWindows(true);
 
         toggleLinked = new Toggle(262, 462, 154, 24);
-        toggleLinked.Text = "VENTILOS LIÉS";
+        toggleLinked.Text = Loc.T("LINKED FANS", "VENTILOS LIÉS");
         toggleLinked.On = linkedFans;
         toggleLinked.Toggled = delegate(bool on) { SetLinkedFans(on); };
 
-        Controls.AddRange(new Control[] { accent, lblTitle, badge, cardCpu, cardGpu, btnEco, btnPerso, btnMax, selector, btnNewPreset, btnDelPreset, curve, toggleStartup, toggleLinked });
+        Controls.AddRange(new Control[] { accent, lblTitle, badge, langSwitch, cardCpu, cardGpu, btnEco, btnPerso, btnMax, selector, btnNewPreset, btnDelPreset, curve, toggleStartup, toggleLinked });
 
         InitTray();
         UpdateTrayMenu();
@@ -1213,7 +1320,7 @@ class MainForm : Form
                 if (!balloonShown)
                 {
                     balloonShown = true;
-                    tray.ShowBalloonTip(2500, "FanControl", "Tourne en arrière-plan. Clic droit sur l'icône pour quitter.", ToolTipIcon.None);
+                    tray.ShowBalloonTip(2500, "FanControl", Loc.T("Running in the background. Right-click the icon to quit.", "Tourne en arrière-plan. Clic droit sur l'icône pour quitter."), ToolTipIcon.None);
                 }
                 return;
             }
@@ -1314,13 +1421,13 @@ class MainForm : Form
         trayMenu.BackColor = Theme.Panel;
         trayMenu.ForeColor = Theme.TextPrimary;
 
-        var miOpen = MakeTrayItem("OUVRIR FANCONTROL", delegate { ShowFromTray(); });
-        miEco = MakeTrayItem("ÉCO", delegate { SetMode(Mode.Eco); });
-        miPerso = MakeTrayItem("PERSO", delegate { SetMode(Mode.Perso); });
+        miOpen = MakeTrayItem(Loc.T("OPEN FANCONTROL", "OUVRIR FANCONTROL"), delegate { ShowFromTray(); });
+        miEco = MakeTrayItem(Loc.T("ECO", "ÉCO"), delegate { SetMode(Mode.Eco); });
+        miPerso = MakeTrayItem(Loc.T("CUSTOM", "PERSO"), delegate { SetMode(Mode.Perso); });
         miMax = MakeTrayItem("MAX", delegate { SetMode(Mode.Max); });
-        miLinked = MakeTrayItem("VENTILOS LIÉS", delegate { SetLinkedFans(!linkedFans); });
-        miStartup = MakeTrayItem("DÉMARRER AVEC WINDOWS", delegate { SetStartWithWindows(!startWithWindows); });
-        var miQuit = MakeTrayItem("QUITTER", delegate { exiting = true; Close(); });
+        miLinked = MakeTrayItem(Loc.T("LINKED FANS", "VENTILOS LIÉS"), delegate { SetLinkedFans(!linkedFans); });
+        miStartup = MakeTrayItem(Loc.T("START WITH WINDOWS", "DÉMARRER AVEC WINDOWS"), delegate { SetStartWithWindows(!startWithWindows); });
+        miQuit = MakeTrayItem(Loc.T("QUIT", "QUITTER"), delegate { exiting = true; Close(); });
 
         trayMenu.Items.AddRange(new ToolStripItem[] {
             miOpen, new ToolStripSeparator(),
@@ -1366,10 +1473,10 @@ class MainForm : Form
     void UpdateTrayTip()
     {
         if (tray == null) return;
-        string tip = "FanControl · " + (mode == Mode.Eco ? "Éco" : mode == Mode.Perso ? "Perso" : "MAX")
+        string tip = "FanControl · " + (mode == Mode.Eco ? Loc.T("Eco", "Éco") : mode == Mode.Perso ? Loc.T("Custom", "Perso") : "MAX")
             + " · CPU " + (fanCpu.Faulty ? "?" : fanCpu.Temp + "°C")
             + " · GPU " + (fanGpu.Faulty ? "?" : fanGpu.Temp + "°C")
-            + (mode == Mode.Perso && critical && !SensorFault ? " · SÉCU" : "");
+            + (mode == Mode.Perso && critical && !SensorFault ? Loc.T(" · SAFE", " · SÉCU") : "");
         if (tip.Length > 63) tip = tip.Substring(0, 63);
         if (tip == lastTip) return;
         lastTip = tip;
@@ -1408,7 +1515,7 @@ class MainForm : Form
         catch (Exception ex)
         {
             Log.Write("demarrage auto", ex);
-            MessageBox.Show(this, "Impossible de modifier le démarrage automatique : " + ex.Message, "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, Loc.T("Unable to change the startup setting: ", "Impossible de modifier le démarrage automatique : ") + ex.Message, "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             startWithWindows = ReadStartWithWindows();
         }
         toggleStartup.On = startWithWindows;
@@ -1425,6 +1532,37 @@ class MainForm : Form
         toggleLinked.Invalidate();
         UpdateTrayMenu();
         ApplyDuty(false);
+    }
+
+    // ---------- langue ----------
+    void SetLanguage(bool fr)
+    {
+        Loc.Fr = fr;
+        Settings.SetInt("Langue", fr ? 1 : 0);
+        ApplyLanguage();
+    }
+
+    void ApplyLanguage()
+    {
+        btnEco.Text = Loc.T("ECO", "ÉCO");
+        btnPerso.Text = Loc.T("CUSTOM", "PERSO");
+        btnNewPreset.Text = Loc.T("NEW", "NOUVEAU");
+        btnDelPreset.Text = Loc.T("DELETE", "SUPPR.");
+        toggleStartup.Text = Loc.T("START WITH WINDOWS", "DÉMARRER AVEC WINDOWS");
+        toggleLinked.Text = Loc.T("LINKED FANS", "VENTILOS LIÉS");
+        miOpen.Text = Loc.T("OPEN FANCONTROL", "OUVRIR FANCONTROL");
+        miEco.Text = Loc.T("ECO", "ÉCO");
+        miPerso.Text = Loc.T("CUSTOM", "PERSO");
+        miLinked.Text = Loc.T("LINKED FANS", "VENTILOS LIÉS");
+        miStartup.Text = Loc.T("START WITH WINDOWS", "DÉMARRER AVEC WINDOWS");
+        miQuit.Text = Loc.T("QUIT", "QUITTER");
+        langSwitch.Invalidate();
+        btnEco.Invalidate(); btnPerso.Invalidate(); btnMax.Invalidate(); btnNewPreset.Invalidate(); btnDelPreset.Invalidate();
+        toggleStartup.Invalidate(); toggleLinked.Invalidate();
+        cardCpu.Invalidate(); cardGpu.Invalidate(); curve.Invalidate();
+        lastTip = null;
+        UpdateTrayMenu();
+        UpdateDisplay();
     }
 
     // ---------- presets ----------
@@ -1491,10 +1629,11 @@ class MainForm : Form
 
         if (presets.Count == 0)
         {
-            presets.Add(new Preset { Name = "Équilibré", Duties = new int[] { 20, 20, 30, 40, 55, 80, 100, 100 } });
-            presets.Add(new Preset { Name = "Silencieux", Duties = new int[] { 20, 20, 20, 25, 35, 55, 80, 100 } });
-            presets.Add(new Preset { Name = "Performant", Duties = new int[] { 30, 35, 45, 60, 80, 100, 100, 100 } });
-            activePreset = "Équilibré";
+            // noms par defaut dans la langue courante
+            presets.Add(new Preset { Name = Loc.T("Balanced", "Équilibré"), Duties = new int[] { 20, 20, 30, 40, 55, 80, 100, 100 } });
+            presets.Add(new Preset { Name = Loc.T("Quiet", "Silencieux"), Duties = new int[] { 20, 20, 20, 25, 35, 55, 80, 100 } });
+            presets.Add(new Preset { Name = Loc.T("Performance", "Performant"), Duties = new int[] { 30, 35, 45, 60, 80, 100, 100, 100 } });
+            activePreset = presets[0].Name;
         }
         if (FindPreset(activePreset) == null) activePreset = presets[0].Name;
 
@@ -1540,11 +1679,11 @@ class MainForm : Form
     // "=" et "*" en tete ont un sens dans presets.txt : un tel nom serait mal relu au prochain lancement
     string NameProblem(string name)
     {
-        if (name.IndexOf('=') >= 0) return "Le nom ne peut pas contenir le caractère « = ».";
-        if (name.StartsWith("*")) return "Le nom ne peut pas commencer par « * ».";
-        foreach (char ch in name) if (char.IsControl(ch)) return "Le nom contient un caractère invalide.";
-        if (name.Length > NameDialog.MaxLength) return "Le nom ne doit pas dépasser " + NameDialog.MaxLength + " caractères.";
-        if (FindPreset(name) != null) return "Un preset porte déjà ce nom.";
+        if (name.IndexOf('=') >= 0) return Loc.T("The name cannot contain the character “=”.", "Le nom ne peut pas contenir le caractère « = ».");
+        if (name.StartsWith("*")) return Loc.T("The name cannot start with “*”.", "Le nom ne peut pas commencer par « * ».");
+        foreach (char ch in name) if (char.IsControl(ch)) return Loc.T("The name contains an invalid character.", "Le nom contient un caractère invalide.");
+        if (name.Length > NameDialog.MaxLength) return Loc.T("The name must not exceed " + NameDialog.MaxLength + " characters.", "Le nom ne doit pas dépasser " + NameDialog.MaxLength + " caractères.");
+        if (FindPreset(name) != null) return Loc.T("A preset already has this name.", "Un preset porte déjà ce nom.");
         return null;
     }
 
@@ -1565,7 +1704,7 @@ class MainForm : Form
         string name = "";
         while (true)
         {
-            name = NameDialog.Ask(this, "Nouveau preset", name);
+            name = NameDialog.Ask(this, Loc.T("New preset", "Nouveau preset"), name);
             if (name == null) return;
             name = name.Trim();
             if (name.Length == 0) return;
@@ -1584,12 +1723,12 @@ class MainForm : Form
     {
         if (presets.Count <= 1)
         {
-            MessageBox.Show(this, "Il faut au moins un preset.", "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, Loc.T("At least one preset is required.", "Il faut au moins un preset."), "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         Preset cur = FindPreset(activePreset);
         if (cur == null) return;
-        if (MessageBox.Show(this, "Supprimer le preset « " + cur.Name + " » ?", "FanControl", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        if (MessageBox.Show(this, Loc.T("Delete preset “" + cur.Name + "”?", "Supprimer le preset « " + cur.Name + " » ?"), "FanControl", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         int idx = presets.IndexOf(cur);
         presets.Remove(cur);
         Preset next = presets[Math.Min(idx, presets.Count - 1)];
@@ -1658,15 +1797,15 @@ class MainForm : Form
         {
             faultNotified = true;
             Log.Write("lecture des temperatures impossible : retour au controle automatique", null);
-            tray.ShowBalloonTip(4000, "FanControl", "Températures illisibles : les ventilateurs sont rendus au contrôle automatique.", ToolTipIcon.Warning);
+            tray.ShowBalloonTip(4000, "FanControl", Loc.T("Temperatures unreadable: fans handed back to automatic control.", "Températures illisibles : les ventilateurs sont rendus au contrôle automatique."), ToolTipIcon.Warning);
         }
     }
 
     string CurveStatus()
     {
         if (mode != Mode.Perso) return null;
-        if (SensorFault) return "CAPTEUR KO · AUTO EC";
-        if (critical) return "SÉCURITÉ " + CriticalOn + "°C · 100 %";
+        if (SensorFault) return Loc.T("SENSOR ERR · EC AUTO", "CAPTEUR KO · AUTO EC");
+        if (critical) return Loc.T("SAFETY " + CriticalOn + "°C · 100 %", "SÉCURITÉ " + CriticalOn + "°C · 100 %");
         return null;
     }
 
@@ -1769,7 +1908,7 @@ static class Program
             }
             if (!Ec.InitIo())
             {
-                MessageBox.Show("Impossible d'initialiser l'accès EC (ClevoEcInfo.dll / pilote zntport).", "FanControl");
+                MessageBox.Show(Loc.T("Cannot initialize EC access (ClevoEcInfo.dll / zntport driver).", "Impossible d'initialiser l'accès EC (ClevoEcInfo.dll / pilote zntport)."), "FanControl");
                 return;
             }
             EcReady = true;
@@ -1790,7 +1929,9 @@ static class Program
         try { if (MainForm.Current != null) MainForm.Current.HideTrayIcon(); } catch { }
         try
         {
-            MessageBox.Show("FanControl a rencontré une erreur et s'est arrêté.\n\nLes ventilateurs ont été rendus au contrôle automatique et le turbo remis comme avant.\n\nDétails : " + Log.FilePath,
+            MessageBox.Show(Loc.T(
+                    "FanControl encountered an error and stopped.\n\nFans have been handed back to automatic control and turbo restored.\n\nDetails: " + Log.FilePath,
+                    "FanControl a rencontré une erreur et s'est arrêté.\n\nLes ventilateurs ont été rendus au contrôle automatique et le turbo remis comme avant.\n\nDétails : " + Log.FilePath),
                 "FanControl", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         catch { }
